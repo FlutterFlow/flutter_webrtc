@@ -97,6 +97,7 @@ void postEvent(FlutterEventSink _Nonnull sink, id _Nullable event) {
 // embedder runs on the platform/main thread — they freeze the UI and reentrantly
 // deadlock during teardown (companion reconnect). Off-loading the whole handler to
 // this serial queue keeps the main thread free to drain WebRTC's async callbacks.
+#if TARGET_OS_OSX
 static dispatch_queue_t WCWebRTCMethodQueue(void) {
   static dispatch_queue_t queue;
   static dispatch_once_t once;
@@ -105,6 +106,7 @@ static dispatch_queue_t WCWebRTCMethodQueue(void) {
   });
   return queue;
 }
+#endif
 
 @implementation FlutterWebRTCPlugin {
 #pragma clang diagnostic pop
@@ -306,6 +308,12 @@ bypassVoiceProcessing:(BOOL)bypassVoiceProcessing {
 // platform/main thread, and marshal `result` back to the main thread (the macOS
 // embedder requires FlutterResult on the platform task runner).
 - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result {
+#if TARGET_OS_OSX
+  // macOS: off-load the whole handler onto the serial background queue so the
+  // synchronous WebRTC BlockingCalls ([pc close], videoTracks/audioTracks,
+  // getStats, …) never freeze the platform/main thread or reentrantly deadlock
+  // during teardown (companion reconnect). Marshal `result` back to the main
+  // thread (the macOS embedder requires FlutterResult on the platform runner).
   FlutterResult mainResult = ^(id _Nullable r) {
     if ([NSThread isMainThread]) {
       result(r);
@@ -318,6 +326,14 @@ bypassVoiceProcessing:(BOOL)bypassVoiceProcessing {
   dispatch_async(WCWebRTCMethodQueue(), ^{
     [self wcHandleMethodCallImpl:call result:mainResult];
   });
+#else
+  // iOS: run on the platform thread, like upstream. Backgrounding the whole
+  // handler aborts during `initialize`: RTCPeerConnectionFactory /
+  // RTCDefaultAudioProcessingModule must be created on the main thread on iOS
+  // (SIGABRT in audio-module init otherwise). The reconnect freeze this patch
+  // fixes is a macOS desktop-embedder problem; the iOS companion is unaffected.
+  [self wcHandleMethodCallImpl:call result:result];
+#endif
 }
 
 - (void)wcHandleMethodCallImpl:(FlutterMethodCall*)call result:(FlutterResult)result {
